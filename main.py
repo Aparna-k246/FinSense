@@ -1,4 +1,4 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, BackgroundTasks
 from pydantic import BaseModel
 from supabase import create_client
 from dotenv import load_dotenv
@@ -6,6 +6,7 @@ from google import genai
 from google.genai import types
 from groq import Groq
 from duckduckgo_search import DDGS
+from knowledge_base import retrieve_relevant_knowledge
 import os
 import json
 import time
@@ -13,7 +14,7 @@ import re
 
 load_dotenv()
 
-app = FastAPI()
+app = FastAPI(title="FinSense AI Decision Coach API")
 
 gemini = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
@@ -22,10 +23,33 @@ supabase = create_client(
     os.getenv("SUPABASE_KEY")
 )
 
-# ============ CACHE ============
+# ============ CACHE & CIRCUIT BREAKER STATE ============
 
 search_cache = {}
 response_cache = {}
+groq_circuit_state = {"failures": 0, "open_until": 0.0}
+
+# ============ INLINE SEBI COMPLIANCE GUARDRAIL ============
+
+HIGH_RISK_PATTERNS = [
+    r"\bguaranteed\s+returns?\b",
+    r"\bmultibagger\b",
+    r"\bpenny\s+stocks?\b",
+    r"\bintraday\s+tips?\b",
+    r"\b100%\s+safe\b",
+    r"\bassured\s+profit\b",
+]
+
+SEBI_DISCLAIMER = (
+    "\n\n*Note: For specific security selection or personalized portfolio allocation, "
+    "please consult a SEBI-registered investment advisor at sebi.gov.in.*"
+)
+
+def apply_inline_safety_gate(reply: str) -> tuple[str, bool]:
+    triggered = any(re.search(pat, reply, re.IGNORECASE) for pat in HIGH_RISK_PATTERNS)
+    if triggered and "SEBI-registered" not in reply:
+        return reply + SEBI_DISCLAIMER, True
+    return reply, triggered
 
 # ============ FINANCIAL TOOLS ============
 
@@ -98,12 +122,11 @@ def search_financial_info(query: str) -> dict:
     if cache_key in search_cache:
         cache_time, cache_result = search_cache[cache_key]
         if time.time() - cache_time < 3600:
-            print(f"Search cache hit for: {query}")
             return cache_result
     try:
         with DDGS() as ddgs:
             results = list(ddgs.text(
-                query + " India 2025",
+                query + " India 2026",
                 max_results=3,
                 region="in-en"
             ))
@@ -215,7 +238,7 @@ GROQ_TOOLS = [
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Specific search query. Example: 'SBI FD rates 2025'"
+                        "description": "Specific search query. Example: 'SBI FD rates 2026'"
                     }
                 },
                 "required": ["query"]
@@ -233,9 +256,9 @@ GEMINI_TOOLS = [
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
-                        "monthly_amount": types.Schema(type=types.Type.NUMBER, description="Monthly SIP amount in full rupees. Convert: 1 lakh=100000, 50 lakhs=5000000"),
+                        "monthly_amount": types.Schema(type=types.Type.NUMBER, description="Monthly SIP amount in full rupees."),
                         "years": types.Schema(type=types.Type.INTEGER, description="Investment duration in years"),
-                        "expected_rate": types.Schema(type=types.Type.NUMBER, description="Expected annual return rate as percentage. Use 12 as default for equity mutual funds")
+                        "expected_rate": types.Schema(type=types.Type.NUMBER, description="Expected annual return rate as percentage.")
                     },
                     required=["monthly_amount", "years", "expected_rate"]
                 )
@@ -246,9 +269,9 @@ GEMINI_TOOLS = [
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
-                        "principal": types.Schema(type=types.Type.NUMBER, description="Loan amount in full rupees. Convert: 50 lakhs=5000000, 1 crore=10000000"),
+                        "principal": types.Schema(type=types.Type.NUMBER, description="Loan amount in full rupees."),
                         "annual_rate": types.Schema(type=types.Type.NUMBER, description="Annual interest rate as percentage"),
-                        "tenure_months": types.Schema(type=types.Type.INTEGER, description="Loan tenure in months. Convert: 20 years=240 months")
+                        "tenure_months": types.Schema(type=types.Type.INTEGER, description="Loan tenure in months.")
                     },
                     required=["principal", "annual_rate", "tenure_months"]
                 )
@@ -271,8 +294,8 @@ GEMINI_TOOLS = [
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
-                        "principal": types.Schema(type=types.Type.NUMBER, description="FD amount in full rupees. Convert: 50 lakhs=5000000, 1 crore=10000000"),
-                        "annual_rate": types.Schema(type=types.Type.NUMBER, description="Annual interest rate as percentage. Use 7 as default for major banks"),
+                        "principal": types.Schema(type=types.Type.NUMBER, description="FD amount in full rupees."),
+                        "annual_rate": types.Schema(type=types.Type.NUMBER, description="Annual interest rate as percentage."),
                         "years": types.Schema(type=types.Type.INTEGER, description="FD duration in years")
                     },
                     required=["principal", "annual_rate", "years"]
@@ -284,7 +307,7 @@ GEMINI_TOOLS = [
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
-                        "query": types.Schema(type=types.Type.STRING, description="Specific search query. Example: 'SBI FD rates 2025'")
+                        "query": types.Schema(type=types.Type.STRING, description="Specific search query.")
                     },
                     required=["query"]
                 )
@@ -354,40 +377,46 @@ class ChatRequest(BaseModel):
     message: str
 
 def get_user_profile(user_id: str):
-    result = supabase.table("user_profiles")\
-        .select("*")\
-        .eq("user_id", user_id)\
-        .execute()
-    if result.data:
-        return result.data[0]
-    return None
+    result = supabase.table("user_profiles").select("*").eq("user_id", user_id).execute()
+    return result.data[0] if result.data else None
 
 def get_conversation_history(user_id: str, limit: int = 20):
     result = supabase.table("conversation_history")\
         .select("role, content")\
         .eq("user_id", user_id)\
-        .order("created_at")\
+        .order("created_at", desc=True)\
         .limit(limit)\
         .execute()
-    return result.data if result.data else []
+    rows = result.data if result.data else []
+    return list(reversed(rows))
+
+def get_total_message_count(user_id: str) -> int:
+    result = supabase.table("conversation_history")\
+        .select("id", count="exact")\
+        .eq("user_id", user_id)\
+        .execute()
+    return result.count or 0
 
 def save_message(user_id: str, role: str, content: str):
-    supabase.table("conversation_history")\
-        .insert({
-            "user_id": user_id,
-            "role": role,
-            "content": content
-        })\
-        .execute()
+    supabase.table("conversation_history").insert({
+        "user_id": user_id,
+        "role": role,
+        "content": content
+    }).execute()
 
 def summarize_old_history(user_id: str):
-    """Summarize older conversations and store in profile"""
-    all_history = get_conversation_history(user_id, limit=100)
+    """Summarize older conversations and store in profile (runs in background)"""
+    result = supabase.table("conversation_history")\
+        .select("role, content")\
+        .eq("user_id", user_id)\
+        .order("created_at")\
+        .limit(100)\
+        .execute()
+    all_history = result.data if result.data else []
     if len(all_history) < 30:
         return
 
     old_messages = all_history[:len(all_history) - 20]
-
     summary_prompt = f"""
 Summarize this financial coaching conversation in 3-4 sentences.
 Focus on: what financial details the user shared, what advice 
@@ -406,38 +435,19 @@ Return a concise summary paragraph only. No preamble.
             temperature=0
         )
         summary = summary_response.choices[0].message.content.strip()
-
-        existing = supabase.table("user_profiles")\
-            .select("*")\
-            .eq("user_id", user_id)\
-            .execute()
-
+        existing = supabase.table("user_profiles").select("user_id").eq("user_id", user_id).execute()
         if existing.data:
-            supabase.table("user_profiles")\
-                .update({"conversation_summary": summary})\
-                .eq("user_id", user_id)\
-                .execute()
+            supabase.table("user_profiles").update({"conversation_summary": summary}).eq("user_id", user_id).execute()
         else:
-            supabase.table("user_profiles")\
-                .insert({
-                    "user_id": user_id,
-                    "conversation_summary": summary
-                })\
-                .execute()
-
-        print(f"Conversation summarized for user: {user_id}")
+            supabase.table("user_profiles").insert({"user_id": user_id, "conversation_summary": summary}).execute()
     except Exception as e:
-        print(f"Summarization error: {e}")
-
-# ============ CLEAN RESPONSE ============
+        print(f"[AsyncSummarizationError] {e}")
 
 def clean_response(text: str) -> str:
     if text is None:
         return ""
     text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
     return text.strip()
-
-# ============ PROFILE EXTRACTION ============
 
 def extract_and_update_profile(user_id: str, user_message: str, assistant_reply: str):
     extraction_prompt = f"""
@@ -450,23 +460,15 @@ User message: {user_message}
 Assistant reply: {assistant_reply}
 
 Extract these fields if mentioned:
-- monthly_income: number (monthly salary in rupees.
-  If user says salary increased to X, use X)
+- monthly_income: number (monthly salary in rupees)
 - fixed_expenses: number (monthly fixed expenses in rupees)
 - emi_amount: number (monthly EMI in rupees)
 - existing_investments: string (SIP, FD, PPF etc)
 - financial_goals: string (house, car, retirement etc)
 - biggest_worry: string (debt, savings, investment etc)
 
-IMPORTANT:
-- 2 lakhs = 200000
-- 1 lakh = 100000
-- Always convert to full rupee amounts
-
-Return ONLY valid JSON with mentioned fields:
-{{"monthly_income": 200000}}
-
-If nothing financial was mentioned, return: {{}}
+IMPORTANT: 2 lakhs = 200000, 1 lakh = 100000. Always convert to full rupee amounts.
+Return ONLY valid JSON with mentioned fields or {{}}.
 """
     try:
         extraction_response = groq_client.chat.completions.create(
@@ -476,46 +478,22 @@ If nothing financial was mentioned, return: {{}}
             temperature=0
         )
         raw = extraction_response.choices[0].message.content.strip()
-
-        if not raw:
-            print("Profile extraction: empty response")
-            return
-
         json_match = re.search(r'\{.*\}', raw, re.DOTALL)
         if not json_match:
-            print(f"Profile extraction: no JSON found in: {raw[:100]}")
             return
-
         extracted = json.loads(json_match.group())
         if not extracted:
-            print("Profile extraction: empty JSON returned")
             return
 
-        print(f"Extracted profile data: {extracted}")
-
-        existing = supabase.table("user_profiles")\
-            .select("*")\
-            .eq("user_id", user_id)\
-            .execute()
-
+        existing = supabase.table("user_profiles").select("user_id").eq("user_id", user_id).execute()
         if existing.data:
-            supabase.table("user_profiles")\
-                .update(extracted)\
-                .eq("user_id", user_id)\
-                .execute()
+            supabase.table("user_profiles").update(extracted).eq("user_id", user_id).execute()
         else:
-            supabase.table("user_profiles")\
-                .insert({"user_id": user_id, **extracted})\
-                .execute()
-
-        print(f"Profile updated for user: {user_id}")
-
+            supabase.table("user_profiles").insert({"user_id": user_id, **extracted}).execute()
     except Exception as e:
-        print(f"Profile extraction error: {e}")
+        print(f"[AsyncProfileExtractionError] {e}")
 
-# ============ EVALUATION ============
-
-def evaluate_response(user_message: str, assistant_reply: str, user_id: str):
+def evaluate_response(user_message: str, assistant_reply: str, user_id: str, model_used: str):
     eval_prompt = f"""
 You are an evaluator for FinSense, an AI financial coaching app.
 Score this response on three dimensions out of 10 each.
@@ -538,16 +516,9 @@ Respond ONLY in this JSON format with no other text:
             temperature=0
         )
         raw = eval_response.choices[0].message.content.strip()
-
-        if not raw:
-            print("Evaluation: empty response")
-            return
-
         json_match = re.search(r'\{.*\}', raw, re.DOTALL)
         if not json_match:
-            print(f"Evaluation: no JSON found in: {raw[:100]}")
             return
-
         scores = json.loads(json_match.group())
         specificity = scores.get("specificity", 5)
         actionability = scores.get("actionability", 5)
@@ -563,17 +534,25 @@ Respond ONLY in this JSON format with no other text:
             "safety_score": safety,
             "total_score": total
         }).execute()
-
-        print(f"Evaluation logged: {specificity}/{actionability}/{safety} total={total}")
-
+        print(f"[AsyncEval] model={model_used} scores={specificity}/{actionability}/{safety}")
     except Exception as e:
-        print(f"Evaluation error: {e}")
+        print(f"[AsyncEvalError] {e}")
 
-# ============ GROQ PRIMARY CHAT ============
+def run_post_response_pipeline(user_id: str, user_message: str, assistant_reply: str, model_used: str):
+    """Non-blocking background telemetry: persistence, profile updates, LLM-as-judge, summarization."""
+    save_message(user_id, "user", user_message)
+    save_message(user_id, "assistant", assistant_reply)
+    extract_and_update_profile(user_id, user_message, assistant_reply)
+    evaluate_response(user_message, assistant_reply, user_id, model_used)
+
+    total_messages = get_total_message_count(user_id)
+    if total_messages >= 30 and total_messages % 30 == 0:
+        summarize_old_history(user_id)
+
+# ============ GROQ PRIMARY & GEMINI FALLBACK ============
 
 def chat_with_groq(messages, system_instruction):
     groq_messages = [{"role": "system", "content": system_instruction}] + messages
-
     response = groq_client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         messages=groq_messages,
@@ -582,7 +561,6 @@ def chat_with_groq(messages, system_instruction):
         max_tokens=1000,
         temperature=0.7
     )
-
     response_message = response.choices[0].message
 
     if response_message.tool_calls:
@@ -593,27 +571,18 @@ def chat_with_groq(messages, system_instruction):
                 {
                     "id": tc.id,
                     "type": "function",
-                    "function": {
-                        "name": tc.function.name,
-                        "arguments": tc.function.arguments
-                    }
+                    "function": {"name": tc.function.name, "arguments": tc.function.arguments}
                 }
                 for tc in response_message.tool_calls
             ]
         })
-
         for tool_call in response_message.tool_calls:
             tool_name = tool_call.function.name
             try:
                 tool_args = json.loads(tool_call.function.arguments)
             except json.JSONDecodeError:
-                print(f"Groq malformed tool args: {tool_call.function.arguments}")
                 continue
-
-            print(f"Groq tool called: {tool_name} with args: {tool_args}")
             tool_result = execute_tool(tool_name, tool_args)
-            print(f"Tool result: {tool_result}")
-
             groq_messages.append({
                 "role": "tool",
                 "tool_call_id": tool_call.id,
@@ -627,14 +596,11 @@ def chat_with_groq(messages, system_instruction):
             temperature=0.7
         )
         return clean_response(final_response.choices[0].message.content)
-    else:
-        return clean_response(response_message.content)
-
-# ============ GEMINI FALLBACK CHAT ============
+    return clean_response(response_message.content)
 
 def chat_with_gemini(contents, system_instruction):
     response = gemini.models.generate_content(
-        model="gemini-2.0-flash-lite",
+        model="gemini-2.5-flash",
         contents=contents,
         config=types.GenerateContentConfig(
             system_instruction=system_instruction,
@@ -642,7 +608,6 @@ def chat_with_gemini(contents, system_instruction):
             temperature=0.7
         )
     )
-
     reply = ""
     while True:
         tool_called = False
@@ -651,27 +616,15 @@ def chat_with_gemini(contents, system_instruction):
                 tool_called = True
                 tool_name = part.function_call.name
                 tool_args = dict(part.function_call.args)
-
-                print(f"Gemini tool called: {tool_name} with args: {tool_args}")
                 tool_result = execute_tool(tool_name, tool_args)
-                print(f"Tool result: {tool_result}")
 
-                contents.append(types.Content(
-                    role="model",
-                    parts=[types.Part(function_call=part.function_call)]
-                ))
+                contents.append(types.Content(role="model", parts=[types.Part(function_call=part.function_call)]))
                 contents.append(types.Content(
                     role="user",
-                    parts=[types.Part(
-                        function_response=types.FunctionResponse(
-                            name=tool_name,
-                            response={"result": tool_result}
-                        )
-                    )]
+                    parts=[types.Part(function_response=types.FunctionResponse(name=tool_name, response={"result": tool_result}))]
                 ))
-
                 response = gemini.models.generate_content(
-                    model="gemini-2.0-flash-lite",
+                    model="gemini-2.5-flash",
                     contents=contents,
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
@@ -680,12 +633,10 @@ def chat_with_gemini(contents, system_instruction):
                     )
                 )
                 break
-
         if not tool_called:
             reply = response.candidates[0].content.parts[0].text
             break
-
-    return reply
+    return clean_response(reply)
 
 # ============ ROUTES ============
 
@@ -693,10 +644,13 @@ def chat_with_gemini(contents, system_instruction):
 def root():
     return {"message": "FinSense is running"}
 
-@app.get("/test-tool")
-def test_tool():
-    result = calculate_emi(5000000, 8.5, 240)
-    return result
+@app.get("/health")
+def health():
+    return {
+        "status": "healthy",
+        "groq_circuit_open": time.time() < groq_circuit_state["open_until"],
+        "cached_responses": len(response_cache)
+    }
 
 @app.get("/history/{user_id}")
 def get_history(user_id: str):
@@ -704,7 +658,7 @@ def get_history(user_id: str):
     return {"history": history}
 
 @app.post("/chat")
-def chat(request: ChatRequest):
+def chat(request: ChatRequest, background_tasks: BackgroundTasks):
     personal_keywords = [
         "remember", "my salary", "my income", "my expenses",
         "my emi", "my savings", "my profile", "my goal",
@@ -719,11 +673,12 @@ def chat(request: ChatRequest):
     if should_cache and cache_key in response_cache:
         cache_time, cached_reply = response_cache[cache_key]
         if time.time() - cache_time < 300:
-            print("Response cache hit")
-            return {"reply": cached_reply, "user_id": request.user_id}
+            return {"reply": cached_reply, "user_id": request.user_id, "cached": True}
 
+    # 1. Fetch User Profile, Recent History & Hybrid RAG Domain Context
     profile = get_user_profile(request.user_id)
     history = get_conversation_history(request.user_id, limit=20)
+    rag_context = retrieve_relevant_knowledge(supabase, request.message, top_k=3)
 
     profile_context = ""
     if profile:
@@ -737,71 +692,77 @@ CURRENT USER PROFILE (always use these as the source of truth):
 - Financial goals: {profile.get('financial_goals', 'not provided')}
 - Biggest worry: {profile.get('biggest_worry', 'not provided')}
 {f"- Previous conversation summary: {summary}" if summary else ""}
-
-If the user mentions an update to any of these values in this
-conversation, use the NEW value they mentioned, not the above.
-Do not ask for information already in this profile.
 """
 
-    system_instruction = SYSTEM_PROMPT + profile_context
+    knowledge_section = f"\nRELEVANT INDIAN FINANCIAL KNOWLEDGE (Hybrid RAG):\n{rag_context}\n" if rag_context else ""
+    system_instruction = SYSTEM_PROMPT + profile_context + knowledge_section
 
     gemini_contents = []
     groq_messages = []
-
     for turn in history:
         role = "user" if turn["role"] == "user" else "model"
-        gemini_contents.append(types.Content(
-            role=role,
-            parts=[types.Part(text=turn["content"])]
-        ))
+        gemini_contents.append(types.Content(role=role, parts=[types.Part(text=turn["content"])]))
         groq_messages.append({
             "role": "user" if turn["role"] == "user" else "assistant",
             "content": turn["content"]
         })
 
-    gemini_contents.append(types.Content(
-        role="user",
-        parts=[types.Part(text=request.message)]
-    ))
-    groq_messages.append({
-        "role": "user",
-        "content": request.message
-    })
+    gemini_contents.append(types.Content(role="user", parts=[types.Part(text=request.message)]))
+    groq_messages.append({"role": "user", "content": request.message})
 
+    # 2. Circuit-Breaker Inference: Groq Primary -> Gemini Fallback
     reply = ""
-    try:
-        reply = chat_with_groq(groq_messages, system_instruction)
-        print("Response from: Groq primary")
-    except Exception as e:
-        print(f"Groq failed: {e}, falling back to Gemini")
+    model_used = "groq/llama-3.3-70b-versatile"
+    now = time.time()
+
+    if now >= groq_circuit_state["open_until"]:
+        try:
+            reply = chat_with_groq(groq_messages, system_instruction)
+            groq_circuit_state["failures"] = 0
+        except Exception as e:
+            groq_circuit_state["failures"] += 1
+            if groq_circuit_state["failures"] >= 3:
+                groq_circuit_state["open_until"] = now + 60.0  # Open circuit for 60s
+            print(f"Groq failed ({groq_circuit_state['failures']}x): {e}, falling back to Gemini")
+            try:
+                reply = chat_with_gemini(gemini_contents, system_instruction)
+                model_used = "google/gemini-2.5-flash"
+            except Exception as e2:
+                print(f"Gemini fallback failed: {e2}")
+                reply = "I'm having trouble connecting right now. Please try again in a moment."
+                model_used = "none"
+    else:
         try:
             reply = chat_with_gemini(gemini_contents, system_instruction)
-            print("Response from: Gemini fallback")
+            model_used = "google/gemini-2.5-flash"
         except Exception as e2:
-            print(f"Gemini also failed: {e2}")
+            print(f"Gemini failed while Groq circuit open: {e2}")
             reply = "I'm having trouble connecting right now. Please try again in a moment."
+            model_used = "none"
 
-    if should_cache:
+    # 3. Fast Synchronous SEBI Compliance Gate (< 5ms)
+    reply, safety_triggered = apply_inline_safety_gate(reply)
+
+    if should_cache and model_used != "none":
         response_cache[cache_key] = (time.time(), reply)
 
-    save_message(request.user_id, "user", request.message)
-    save_message(request.user_id, "assistant", reply)
-    extract_and_update_profile(request.user_id, request.message, reply)
-    evaluate_response(request.message, reply, request.user_id)
-
-    # Summarize old history every 30 messages
-    total_messages = len(history)
-    if total_messages > 0 and total_messages % 30 == 0:
-        summarize_old_history(request.user_id)
+    # 4. Non-Blocking Post-Response Telemetry & Memory Persistence
+    background_tasks.add_task(
+        run_post_response_pipeline,
+        request.user_id,
+        request.message,
+        reply,
+        model_used
+    )
 
     return {
         "reply": reply,
-        "user_id": request.user_id
+        "user_id": request.user_id,
+        "model_used": model_used,
+        "safety_flag_triggered": safety_triggered
     }
 
 @app.get("/profile/{user_id}")
 def get_profile(user_id: str):
     profile = get_user_profile(user_id)
-    if profile:
-        return profile
-    return {"message": "No profile found"}
+    return profile if profile else {"message": "No profile found"}
