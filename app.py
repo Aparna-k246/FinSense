@@ -5,7 +5,7 @@ import os
 
 SUPABASE_URL = st.secrets["SUPABASE_URL"]
 SUPABASE_KEY = st.secrets["SUPABASE_KEY"]
-BACKEND_URL = "https://finsense-production-b33a.up.railway.app"
+BACKEND_URL = st.secrets.get("BACKEND_URL", os.getenv("BACKEND_URL", "http://127.0.0.1:8000"))
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
@@ -265,6 +265,16 @@ def show_auth_page():
                             st.error("Please enter a valid email address.")
                         else:
                             st.error("Sign up failed. Please try again.")
+        st.markdown("<div style='height:12px'></div>", unsafe_allow_html=True)
+        if st.button("Continue as Demo User (Skip Login)", use_container_width=True, key="demo_btn"):
+            from types import SimpleNamespace
+            st.session_state.user = SimpleNamespace(
+                id="00000000-0000-0000-0000-000000000001",
+                email="demo@finsense.ai"
+            )
+            st.session_state.messages = []
+            st.session_state.history_loaded = False
+            st.rerun()
 
         st.markdown("""
         <div style="margin-top:24px; text-align:center;">
@@ -298,6 +308,24 @@ def load_chat_history(user_id: str):
     except Exception:
         pass
     return []
+
+def send_chat_message(user_id: str, message: str) -> str:
+    try:
+        response = requests.post(
+            f"{BACKEND_URL}/chat",
+            json={"user_id": user_id, "message": message},
+            timeout=60
+        )
+        data = response.json()
+        reply = data["reply"]
+        model_used = data.get("model_used", "")
+        if model_used:
+            reply += f"\n\n<sub>⚡ Served by `{model_used}`</sub>"
+        return reply
+    except requests.exceptions.Timeout:
+        return "Taking longer than expected. Please try again."
+    except Exception:
+        return "Something went wrong. Please try again."
 
 # ============ CHAT PAGE ============
 
@@ -455,18 +483,7 @@ def show_chat_page():
                     st.session_state.messages.append(
                         {"role": "user", "content": suggestion})
                     with st.spinner("FinSense is thinking..."):
-                        try:
-                            resp = requests.post(
-                                f"{BACKEND_URL}/chat",
-                                json={"user_id": user.id,
-                                      "message": suggestion},
-                                timeout=60
-                            )
-                            reply = resp.json()["reply"]
-                        except requests.exceptions.Timeout:
-                            reply = "Taking longer than expected. Please try again."
-                        except Exception:
-                            reply = "Something went wrong. Please try again."
+                        reply = send_chat_message(user.id, suggestion)
                     st.session_state.messages.append(
                         {"role": "assistant", "content": reply})
                     st.session_state.profile = fetch_profile(user.id)
@@ -480,18 +497,7 @@ def show_chat_page():
                     st.session_state.messages.append(
                         {"role": "user", "content": suggestion})
                     with st.spinner("FinSense is thinking..."):
-                        try:
-                            resp = requests.post(
-                                f"{BACKEND_URL}/chat",
-                                json={"user_id": user.id,
-                                      "message": suggestion},
-                                timeout=60
-                            )
-                            reply = resp.json()["reply"]
-                        except requests.exceptions.Timeout:
-                            reply = "Taking longer than expected. Please try again."
-                        except Exception:
-                            reply = "Something went wrong. Please try again."
+                        reply = send_chat_message(user.id, suggestion)
                     st.session_state.messages.append(
                         {"role": "assistant", "content": reply})
                     st.session_state.profile = fetch_profile(user.id)
@@ -500,7 +506,7 @@ def show_chat_page():
     # ── Messages ──
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
-            st.markdown(message["content"])
+            st.markdown(message["content"], unsafe_allow_html=True)
 
     # ── Input ──
     if prompt := st.chat_input("Ask about your finances..."):
@@ -511,18 +517,8 @@ def show_chat_page():
 
         with st.chat_message("assistant"):
             with st.spinner("FinSense is thinking..."):
-                try:
-                    response = requests.post(
-                        f"{BACKEND_URL}/chat",
-                        json={"user_id": user.id, "message": prompt},
-                        timeout=60
-                    )
-                    reply = response.json()["reply"]
-                except requests.exceptions.Timeout:
-                    reply = "Taking longer than expected. Please try again."
-                except Exception:
-                    reply = "Something went wrong. Please try again."
-            st.markdown(reply)
+                reply = send_chat_message(user.id, prompt)
+            st.markdown(reply, unsafe_allow_html=True)
 
         st.session_state.messages.append(
             {"role": "assistant", "content": reply})

@@ -18,6 +18,8 @@ app = FastAPI(title="FinSense AI Decision Coach API")
 
 gemini = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 supabase = create_client(
     os.getenv("SUPABASE_URL"),
     os.getenv("SUPABASE_KEY")
@@ -429,7 +431,7 @@ Return a concise summary paragraph only. No preamble.
 """
     try:
         summary_response = groq_client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model=GROQ_MODEL,
             messages=[{"role": "user", "content": summary_prompt}],
             max_tokens=300,
             temperature=0
@@ -472,7 +474,7 @@ Return ONLY valid JSON with mentioned fields or {{}}.
 """
     try:
         extraction_response = groq_client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model=GROQ_MODEL,
             messages=[{"role": "user", "content": extraction_prompt}],
             max_tokens=200,
             temperature=0
@@ -510,7 +512,7 @@ Respond ONLY in this JSON format with no other text:
 """
     try:
         eval_response = groq_client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model=GROQ_MODEL,
             messages=[{"role": "user", "content": eval_prompt}],
             max_tokens=100,
             temperature=0
@@ -554,12 +556,12 @@ def run_post_response_pipeline(user_id: str, user_message: str, assistant_reply:
 def chat_with_groq(messages, system_instruction):
     groq_messages = [{"role": "system", "content": system_instruction}] + messages
     response = groq_client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=GROQ_MODEL,
         messages=groq_messages,
         tools=GROQ_TOOLS,
         tool_choice="auto",
-        max_tokens=1000,
-        temperature=0.7
+        max_tokens= 2048,
+        temperature = 0.7
     )
     response_message = response.choices[0].message
 
@@ -590,17 +592,17 @@ def chat_with_groq(messages, system_instruction):
             })
 
         final_response = groq_client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model=GROQ_MODEL,
             messages=groq_messages,
-            max_tokens=1000,
-            temperature=0.7
+            max_tokens= 2048,
+            temperature= 0.7
         )
         return clean_response(final_response.choices[0].message.content)
     return clean_response(response_message.content)
 
 def chat_with_gemini(contents, system_instruction):
     response = gemini.models.generate_content(
-        model="gemini-2.5-flash",
+        model=GEMINI_MODEL,
         contents=contents,
         config=types.GenerateContentConfig(
             system_instruction=system_instruction,
@@ -608,35 +610,45 @@ def chat_with_gemini(contents, system_instruction):
             temperature=0.7
         )
     )
-    reply = ""
-    while True:
-        tool_called = False
-        for part in response.candidates[0].content.parts:
-            if hasattr(part, "function_call") and part.function_call and part.function_call.name:
-                tool_called = True
-                tool_name = part.function_call.name
-                tool_args = dict(part.function_call.args)
-                tool_result = execute_tool(tool_name, tool_args)
 
-                contents.append(types.Content(role="model", parts=[types.Part(function_call=part.function_call)]))
-                contents.append(types.Content(
-                    role="user",
-                    parts=[types.Part(function_response=types.FunctionResponse(name=tool_name, response={"result": tool_result}))]
-                ))
-                response = gemini.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        tools=GEMINI_TOOLS,
-                        temperature=0.7
-                    )
+    while True:
+        candidate_content = response.candidates[0].content
+        function_calls = [
+            part.function_call
+            for part in candidate_content.parts
+            if getattr(part, "function_call", None) and part.function_call.name
+        ]
+
+        if not function_calls:
+            text_parts = [p.text for p in candidate_content.parts if getattr(p, "text", None)]
+            return clean_response("".join(text_parts))
+
+        # Preserve full model Content object so Gemini 3.5 thought_signature stays intact
+        contents.append(candidate_content)
+
+        response_parts = []
+        for fc in function_calls:
+            tool_name = fc.name
+            tool_args = dict(fc.args)
+            tool_result = execute_tool(tool_name, tool_args)
+            response_parts.append(
+                types.Part.from_function_response(
+                    name=tool_name,
+                    response={"result": tool_result}
                 )
-                break
-        if not tool_called:
-            reply = response.candidates[0].content.parts[0].text
-            break
-    return clean_response(reply)
+            )
+
+        contents.append(types.Content(role="user", parts=response_parts))
+
+        response = gemini.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                tools=GEMINI_TOOLS,
+                temperature=0.7
+            )
+        )
 
 # ============ ROUTES ============
 
@@ -648,6 +660,8 @@ def root():
 def health():
     return {
         "status": "healthy",
+        "groq_model": GROQ_MODEL,
+        "gemini_model": GEMINI_MODEL,
         "groq_circuit_open": time.time() < groq_circuit_state["open_until"],
         "cached_responses": len(response_cache)
     }
@@ -712,7 +726,7 @@ CURRENT USER PROFILE (always use these as the source of truth):
 
     # 2. Circuit-Breaker Inference: Groq Primary -> Gemini Fallback
     reply = ""
-    model_used = "groq/llama-3.3-70b-versatile"
+    model_used = f"groq/{GROQ_MODEL}"
     now = time.time()
 
     if now >= groq_circuit_state["open_until"]:
@@ -726,7 +740,7 @@ CURRENT USER PROFILE (always use these as the source of truth):
             print(f"Groq failed ({groq_circuit_state['failures']}x): {e}, falling back to Gemini")
             try:
                 reply = chat_with_gemini(gemini_contents, system_instruction)
-                model_used = "google/gemini-2.5-flash"
+                model_used = f"google/{GEMINI_MODEL}"
             except Exception as e2:
                 print(f"Gemini fallback failed: {e2}")
                 reply = "I'm having trouble connecting right now. Please try again in a moment."
@@ -734,7 +748,7 @@ CURRENT USER PROFILE (always use these as the source of truth):
     else:
         try:
             reply = chat_with_gemini(gemini_contents, system_instruction)
-            model_used = "google/gemini-2.5-flash"
+            model_used = f"google/{GEMINI_MODEL}"
         except Exception as e2:
             print(f"Gemini failed while Groq circuit open: {e2}")
             reply = "I'm having trouble connecting right now. Please try again in a moment."

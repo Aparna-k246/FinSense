@@ -1,4 +1,4 @@
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from main import (
     calculate_sip_returns,
     calculate_emi,
@@ -9,7 +9,7 @@ from main import (
 )
 from knowledge_base import retrieve_relevant_knowledge
 
-mcp = FastMCP("FinSense Financial Tools")
+mcp = MCPServer("FinSense Financial Tools")
 
 @mcp.tool()
 def sip_calculator(monthly_amount: float, years: int, expected_rate: float = 12.0) -> dict:
