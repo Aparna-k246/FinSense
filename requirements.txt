@@ -12,3 +12,5 @@ numpy
 requests
 streamlit
 mcp
+gradio
+spaces
